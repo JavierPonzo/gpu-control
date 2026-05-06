@@ -5,7 +5,7 @@ import { StatCard } from "./components/StatCard";
 import { LiveChart } from "./components/LiveChart";
 import { IssueList } from "./components/IssueList";
 import { ControlPanel } from "./components/ControlPanel";
-import type { GpuStats, CpuStats, MemoryStats, BatteryStats, DiskStats, SystemIssue, HistoryPoint, KernelMessage } from "./types";
+import type { GpuStats, CpuStats, MemoryStats, BatteryStats, DiskStats, SystemIssue, HistoryPoint, KernelMessage, SystemInfo } from "./types";
 import "./index.css";
 
 type Tab = "overview" | "gpu" | "cpu" | "memory" | "storage" | "issues" | "controls" | "logs";
@@ -46,6 +46,7 @@ export default function App() {
   const [history, setHistory] = useState<HistoryPoint[]>([]);
   const [uptime, setUptime] = useState(0);
   const [logs, setLogs] = useState<KernelMessage[]>([]);
+  const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
   const [toast, setToast] = useState<{ msg: string; ok: boolean } | null>(null);
   const [updates, setUpdates] = useState<string>("?");
   const historyRef = useRef(history);
@@ -111,6 +112,7 @@ export default function App() {
   }
 
   useEffect(() => {
+    invoke<SystemInfo>("get_system_info").then(setSysInfo).catch(() => {});
     fetchAll();
     fetchLogs();
     fetchUpdates();
@@ -143,9 +145,10 @@ export default function App() {
       {/* Sidebar */}
       <aside className="w-52 bg-slate-950 border-r border-slate-800 flex flex-col">
         <div className="p-4 border-b border-slate-800">
-          <div className="text-xs text-slate-500 font-mono">RTX 5070 Max-Q</div>
+          <div className="text-xs text-slate-500 font-mono truncate">{gpu?.name ?? "Detecting GPU…"}</div>
           <div className="text-sm font-semibold text-green-400 mt-0.5">GPU Control</div>
-          <div className="text-xs text-slate-600 mt-1">Up {formatUptime(uptime)}</div>
+          <div className="text-xs text-slate-600 mt-0.5 truncate">{sysInfo?.distro?.split(' ').slice(0,2).join(' ') ?? "Linux"}</div>
+          <div className="text-xs text-slate-600 mt-0.5">Up {formatUptime(uptime)}</div>
         </div>
 
         <nav className="flex-1 p-2 flex flex-col gap-0.5">

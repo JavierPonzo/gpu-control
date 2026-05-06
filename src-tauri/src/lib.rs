@@ -5,6 +5,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
+            commands::get_system_info,
             commands::get_gpu_stats,
             commands::get_cpu_stats,
             commands::get_memory_stats,
@@ -17,6 +18,7 @@ pub fn run() {
             commands::set_cpu_governor,
             commands::get_top_processes,
             commands::run_dnf_check,
+            commands::run_update_check,
             commands::get_kernel_messages,
         ])
         .run(tauri::generate_context!())

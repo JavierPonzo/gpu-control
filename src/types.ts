@@ -1,5 +1,20 @@
+export interface SystemInfo {
+  distro: string;
+  distro_id: string;
+  kernel: string;
+  gpu_vendor: string;
+  has_nvidia: boolean;
+  has_amd_gpu: boolean;
+  package_manager: string;
+  privilege_tool: string;
+  has_journalctl: boolean;
+  battery_name: string;
+  ac_name: string;
+}
+
 export interface GpuStats {
   name: string;
+  vendor: string;
   driver_version: string;
   memory_total_mb: number;
   memory_used_mb: number;
