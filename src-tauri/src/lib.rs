@@ -17,7 +17,6 @@ pub fn run() {
             commands::set_gpu_persistence,
             commands::set_cpu_governor,
             commands::get_top_processes,
-            commands::run_dnf_check,
             commands::run_update_check,
             commands::list_updates,
             commands::install_all_updates,

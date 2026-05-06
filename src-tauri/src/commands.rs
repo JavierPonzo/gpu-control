@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::process::Command;
+use std::sync::OnceLock;
 
 // ── Structs ───────────────────────────────────────────────────────────────────
 
@@ -92,6 +94,29 @@ pub struct SystemInfo {
     pub ac_name: String,
 }
 
+// ── Cache ─────────────────────────────────────────────────────────────────────
+
+static SYSTEM_INFO: OnceLock<SystemInfo> = OnceLock::new();
+
+fn cached_system_info() -> &'static SystemInfo {
+    SYSTEM_INFO.get_or_init(|| {
+        let distro_id = detect_distro_id();
+        let distro = detect_distro_name();
+        let kernel = read_file("/proc/version").split_whitespace().nth(2).unwrap_or("unknown").to_string();
+        let package_manager = detect_package_manager(&distro_id);
+        let privilege_tool = detect_privilege_tool();
+        let has_journalctl = cmd_exists("journalctl");
+        let (has_nvidia, has_amd_gpu) = detect_gpu_vendor();
+        let gpu_vendor = if has_nvidia { "nvidia".into() } else if has_amd_gpu { "amd".into() } else { "unknown".into() };
+        let (battery_name, ac_name) = detect_battery();
+
+        SystemInfo {
+            distro, distro_id, kernel, gpu_vendor, has_nvidia, has_amd_gpu,
+            package_manager, privilege_tool, has_journalctl, battery_name, ac_name,
+        }
+    })
+}
+
 // ── Utilities ─────────────────────────────────────────────────────────────────
 
 fn run_cmd(cmd: &str, args: &[&str]) -> String {
@@ -100,6 +125,16 @@ fn run_cmd(cmd: &str, args: &[&str]) -> String {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
+}
+
+fn run_privileged(args: &[&str]) -> Result<String, String> {
+    let tool = cached_system_info().privilege_tool.as_str();
+    let output = Command::new(tool).args(args).output().map_err(|e| e.to_string())?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
 }
 
 fn cmd_exists(cmd: &str) -> bool {
@@ -218,29 +253,16 @@ fn detect_cpu_temp() -> f32 {
 
 #[tauri::command]
 pub fn get_system_info() -> SystemInfo {
-    let distro_id = detect_distro_id();
-    let distro = detect_distro_name();
-    let kernel = read_file("/proc/version").split_whitespace().nth(2).unwrap_or("unknown").to_string();
-    let package_manager = detect_package_manager(&distro_id);
-    let privilege_tool = detect_privilege_tool();
-    let has_journalctl = cmd_exists("journalctl");
-    let (has_nvidia, has_amd_gpu) = detect_gpu_vendor();
-    let gpu_vendor = if has_nvidia { "nvidia".into() } else if has_amd_gpu { "amd".into() } else { "unknown".into() };
-    let (battery_name, ac_name) = detect_battery();
-
-    SystemInfo {
-        distro, distro_id, kernel, gpu_vendor, has_nvidia, has_amd_gpu,
-        package_manager, privilege_tool, has_journalctl, battery_name, ac_name,
-    }
+    cached_system_info().clone()
 }
 
 #[tauri::command]
 pub fn get_gpu_stats() -> Result<GpuStats, String> {
-    let (has_nvidia, has_amd) = detect_gpu_vendor();
+    let info = cached_system_info();
 
-    if has_nvidia {
+    if info.has_nvidia {
         get_nvidia_stats()
-    } else if has_amd {
+    } else if info.has_amd_gpu {
         get_amd_stats()
     } else {
         // Intel or no dedicated GPU — return basic info from lspci
@@ -395,7 +417,9 @@ pub fn get_memory_stats() -> MemoryStats {
 
 #[tauri::command]
 pub fn get_battery_stats() -> BatteryStats {
-    let (bat, ac) = detect_battery();
+    let info = cached_system_info();
+    let bat = &info.battery_name;
+    let ac = &info.ac_name;
     let ps = "/sys/class/power_supply";
 
     let capacity = if bat.is_empty() { 0 } else {
@@ -470,8 +494,8 @@ pub fn get_uptime() -> u64 {
 #[tauri::command]
 pub fn get_system_issues(gpu: GpuStats, cpu: CpuStats, memory: MemoryStats, battery: BatteryStats) -> Vec<SystemIssue> {
     let mut issues = vec![];
-    let privilege = detect_privilege_tool();
-    let pm = detect_package_manager(&detect_distro_id());
+    let info = cached_system_info();
+    let privilege = &info.privilege_tool;
 
     // GPU power throttle (NVIDIA only — AMD/integrated don't expose this)
     if gpu.vendor == "nvidia" && gpu.power_limit_w > 0.0 && gpu.power_limit_max_w > 0.0
@@ -542,47 +566,42 @@ pub fn get_system_issues(gpu: GpuStats, cpu: CpuStats, memory: MemoryStats, batt
         });
     }
 
-    // Package updates available check
-    let _ = pm; // used in Controls
-
     issues
 }
 
 #[tauri::command]
 pub fn set_gpu_power_limit(watts: u32) -> Result<String, String> {
-    let tool = detect_privilege_tool();
-    let output = Command::new(&tool).args(["nvidia-smi", "-pl", &watts.to_string()])
-        .output().map_err(|e| e.to_string())?;
-    if output.status.success() { Ok(format!("GPU power limit set to {}W", watts)) }
-    else { Err(String::from_utf8_lossy(&output.stderr).to_string()) }
+    run_privileged(&["nvidia-smi", "-pl", &watts.to_string()])
+        .map(|_| format!("GPU power limit set to {}W", watts))
 }
 
 #[tauri::command]
 pub fn set_gpu_persistence(enabled: bool) -> Result<String, String> {
-    let tool = detect_privilege_tool();
     let flag = if enabled { "1" } else { "0" };
-    let output = Command::new(&tool).args(["nvidia-smi", "-pm", flag])
-        .output().map_err(|e| e.to_string())?;
-    if output.status.success() { Ok(format!("GPU persistence: {}", if enabled { "enabled" } else { "disabled" })) }
-    else { Err(String::from_utf8_lossy(&output.stderr).to_string()) }
+    run_privileged(&["nvidia-smi", "-pm", flag])
+        .map(|_| format!("GPU persistence: {}", if enabled { "enabled" } else { "disabled" }))
 }
+
+const VALID_GOVERNORS: &[&str] = &["performance", "powersave", "schedutil", "ondemand", "conservative"];
 
 #[tauri::command]
 pub fn set_cpu_governor(governor: String) -> Result<String, String> {
-    let tool = detect_privilege_tool();
+    if !VALID_GOVERNORS.contains(&governor.as_str()) {
+        return Err("Invalid governor".into());
+    }
 
     // Try cpupower first, fall back to direct sysfs write
     if cmd_exists("cpupower") {
-        let output = Command::new(&tool).args(["cpupower", "frequency-set", "-g", &governor])
-            .output().map_err(|e| e.to_string())?;
-        if output.status.success() { return Ok(format!("CPU governor set to {}", governor)); }
+        if let Ok(_) = run_privileged(&["cpupower", "frequency-set", "-g", &governor]) {
+            return Ok(format!("CPU governor set to {}", governor));
+        }
     }
 
     // Direct sysfs fallback — works everywhere without cpupower
     let threads = parse_u32(&run_cmd("nproc", &[]));
     for i in 0..threads {
         let path = format!("/sys/devices/system/cpu/cpu{}/cpufreq/scaling_governor", i);
-        let _ = Command::new(&tool).args(["sh", "-c", &format!("echo {} > {}", governor, path)]).output();
+        let _ = run_privileged(&["sh", "-c", &format!("echo {} > {}", governor, path)]);
     }
     Ok(format!("CPU governor set to {} (via sysfs)", governor))
 }
@@ -609,7 +628,7 @@ pub struct UpdatePackage {
 
 #[tauri::command]
 pub fn run_update_check() -> String {
-    let pm = detect_package_manager(&detect_distro_id());
+    let pm = &cached_system_info().package_manager;
     match pm.as_str() {
         "dnf"    => run_cmd("sh", &["-c", "dnf check-update --quiet 2>/dev/null | grep -c '^[a-zA-Z]'"]),
         "apt"    => run_cmd("sh", &["-c", "apt list --upgradable 2>/dev/null | grep -c upgradable"]),
@@ -619,15 +638,9 @@ pub fn run_update_check() -> String {
     }
 }
 
-// Keep old name for backwards compat with frontend
-#[tauri::command]
-pub fn run_dnf_check() -> String {
-    run_update_check()
-}
-
 #[tauri::command]
 pub fn list_updates() -> Vec<UpdatePackage> {
-    let pm = detect_package_manager(&detect_distro_id());
+    let pm = &cached_system_info().package_manager;
     let mut packages = vec![];
 
     match pm.as_str() {
@@ -681,31 +694,26 @@ pub fn list_updates() -> Vec<UpdatePackage> {
 
 #[tauri::command]
 pub fn install_all_updates() -> Result<String, String> {
-    let pm = detect_package_manager(&detect_distro_id());
-    let tool = detect_privilege_tool();
+    let info = cached_system_info();
+    let pm = &info.package_manager;
 
     let cmd = match pm.as_str() {
-        "dnf"    => format!("{} dnf upgrade -y", tool),
-        "apt"    => format!("{} apt upgrade -y", tool),
-        "pacman" => format!("{} pacman -Syu --noconfirm", tool),
-        "zypper" => format!("{} zypper update -y", tool),
+        "dnf"    => format!("dnf upgrade -y"),
+        "apt"    => format!("apt upgrade -y"),
+        "pacman" => format!("pacman -Syu --noconfirm"),
+        "zypper" => format!("zypper update -y"),
         _ => return Err("Unknown package manager".into()),
     };
 
-    let output = Command::new("sh").args(["-c", &cmd])
-        .output().map_err(|e| e.to_string())?;
-
-    if output.status.success() {
-        Ok(format!("All updates installed via {}", pm))
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).to_string())
-    }
+    let args: Vec<&str> = cmd.split_whitespace().collect();
+    run_privileged(&args)
+        .map(|_| format!("All updates installed via {}", pm))
 }
 
 #[tauri::command]
 pub fn install_package(package_name: String) -> Result<String, String> {
-    let pm = detect_package_manager(&detect_distro_id());
-    let tool = detect_privilege_tool();
+    let info = cached_system_info();
+    let pm = &info.package_manager;
 
     // Basic safety: only allow alphanumeric, dash, dot, underscore in package names
     if !package_name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '.' || c == '_') {
@@ -713,26 +721,21 @@ pub fn install_package(package_name: String) -> Result<String, String> {
     }
 
     let cmd = match pm.as_str() {
-        "dnf"    => format!("{} dnf upgrade -y {}", tool, package_name),
-        "apt"    => format!("{} apt install -y {}", tool, package_name),
-        "pacman" => format!("{} pacman -S --noconfirm {}", tool, package_name),
-        "zypper" => format!("{} zypper install -y {}", tool, package_name),
+        "dnf"    => format!("dnf upgrade -y {}", package_name),
+        "apt"    => format!("apt install -y {}", package_name),
+        "pacman" => format!("pacman -S --noconfirm {}", package_name),
+        "zypper" => format!("zypper install -y {}", package_name),
         _ => return Err("Unknown package manager".into()),
     };
 
-    let output = Command::new("sh").args(["-c", &cmd])
-        .output().map_err(|e| e.to_string())?;
-
-    if output.status.success() {
-        Ok(format!("Updated {}", package_name))
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).to_string())
-    }
+    let args: Vec<&str> = cmd.split_whitespace().collect();
+    run_privileged(&args)
+        .map(|_| format!("Updated {}", package_name))
 }
 
 #[tauri::command]
 pub fn get_kernel_messages() -> Vec<KernelMessage> {
-    let raw = if cmd_exists("journalctl") {
+    let raw = if cached_system_info().has_journalctl {
         run_cmd("sh", &["-c",
             "journalctl -k -n 300 --no-pager -q 2>/dev/null \
              | grep -iE '(nvidia|nvrm|scsi.*fail|enclosure.*fail|freeze|soft.lockup|hard.lockup|kernel.panic|oom.killer|out.of.memory|thermal.*trip|gpu.*error|amdgpu.*error)' \
@@ -747,32 +750,24 @@ pub fn get_kernel_messages() -> Vec<KernelMessage> {
         ])
     };
 
-    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut messages: Vec<KernelMessage> = vec![];
-
+    // First pass: build dedup map of body -> (first_line, count)
+    let mut body_map: HashMap<String, (String, usize)> = HashMap::new();
     for line in raw.lines() {
-        let body: String = line.splitn(4, ' ').skip(3).collect::<String>();
-        let count = seen.entry(body.clone()).or_insert(0);
-        *count += 1;
-        if *count == 1 {
-            let (severity, note) = classify_kernel_message(line);
-            messages.push(KernelMessage { raw: line.to_string(), severity, note });
-        }
+        let body: String = line.splitn(4, ' ').skip(3).collect();
+        let entry = body_map.entry(body).or_insert_with(|| (line.to_string(), 0));
+        entry.1 += 1;
     }
 
-    // Add repeat counts
-    for (body, count) in &seen {
-        if *count > 1 {
-            if let Some(msg) = messages.iter_mut().find(|m| m.raw.contains(body.as_str())) {
-                if !msg.note.starts_with('[') {
-                    let existing = msg.note.clone();
-                    msg.note = format!("[×{count}] {existing}");
-                }
-            }
-        }
-    }
-
-    messages
+    // Second pass: build output with count prefix when repeated
+    body_map.into_values().map(|(line, count)| {
+        let (severity, base_note) = classify_kernel_message(&line);
+        let note = if count > 1 {
+            format!("[×{count}] {base_note}")
+        } else {
+            base_note
+        };
+        KernelMessage { raw: line, severity, note }
+    }).collect()
 }
 
 fn classify_kernel_message(line: &str) -> (String, String) {
