@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Monitor, Cpu, MemoryStick, HardDrive, AlertTriangle, Settings, Activity, Terminal } from "lucide-react";
+import { Monitor, Cpu, MemoryStick, HardDrive, AlertTriangle, Settings, Activity, Terminal, RefreshCcw } from "lucide-react";
 import { StatCard } from "./components/StatCard";
 import { LiveChart } from "./components/LiveChart";
 import { IssueList } from "./components/IssueList";
 import { ControlPanel } from "./components/ControlPanel";
-import type { GpuStats, CpuStats, MemoryStats, BatteryStats, DiskStats, SystemIssue, HistoryPoint, KernelMessage, SystemInfo } from "./types";
+import type { GpuStats, CpuStats, MemoryStats, BatteryStats, DiskStats, SystemIssue, HistoryPoint, KernelMessage, SystemInfo, UpdatePackage } from "./types";
 import "./index.css";
 
-type Tab = "overview" | "gpu" | "cpu" | "memory" | "storage" | "issues" | "controls" | "logs";
+type Tab = "overview" | "gpu" | "cpu" | "memory" | "storage" | "issues" | "controls" | "updates" | "logs";
 
 const MAX_HISTORY = 60;
 
@@ -47,6 +47,9 @@ export default function App() {
   const [uptime, setUptime] = useState(0);
   const [logs, setLogs] = useState<KernelMessage[]>([]);
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
+  const [updateList, setUpdateList] = useState<UpdatePackage[]>([]);
+  const [updatesLoading, setUpdatesLoading] = useState(false);
+  const [updatingPkg, setUpdatingPkg] = useState<string | null>(null);
   const [toast, setToast] = useState<{ msg: string; ok: boolean } | null>(null);
   const [updates, setUpdates] = useState<string>("?");
   const historyRef = useRef(history);
@@ -107,8 +110,42 @@ export default function App() {
   }
 
   async function fetchUpdates() {
-    const count = await invoke<string>("run_dnf_check").catch(() => "?");
+    const count = await invoke<string>("run_update_check").catch(() => "?");
     setUpdates(count.trim() || "0");
+  }
+
+  async function fetchUpdateList() {
+    setUpdatesLoading(true);
+    const list = await invoke<UpdatePackage[]>("list_updates").catch(() => []);
+    setUpdateList(list);
+    setUpdates(String(list.length));
+    setUpdatesLoading(false);
+  }
+
+  async function installAll() {
+    setUpdatingPkg("all");
+    try {
+      const msg = await invoke<string>("install_all_updates");
+      showToast(msg, true);
+      await fetchUpdateList();
+      await fetchUpdates();
+    } catch (e) {
+      showToast(String(e), false);
+    }
+    setUpdatingPkg(null);
+  }
+
+  async function installOne(pkg: string) {
+    setUpdatingPkg(pkg);
+    try {
+      const msg = await invoke<string>("install_package", { packageName: pkg });
+      showToast(msg, true);
+      setUpdateList(prev => prev.filter(p => p.name !== pkg));
+      setUpdates(prev => String(Math.max(0, parseInt(prev) - 1)));
+    } catch (e) {
+      showToast(String(e), false);
+    }
+    setUpdatingPkg(null);
   }
 
   useEffect(() => {
@@ -134,6 +171,7 @@ export default function App() {
     { id: "storage", label: "Storage", icon: <HardDrive className="w-4 h-4" /> },
     { id: "issues", label: "Issues", icon: <AlertTriangle className="w-4 h-4" />, badge: issues.filter(i => i.severity !== "info").length > 0 ? String(issues.filter(i => i.severity !== "info").length) : undefined },
     { id: "controls", label: "Controls", icon: <Settings className="w-4 h-4" /> },
+    { id: "updates", label: "Updates", icon: <RefreshCcw className="w-4 h-4" />, badge: updates !== "0" && updates !== "?" ? updates : undefined },
     { id: "logs", label: "Logs", icon: <Terminal className="w-4 h-4" />, badge: logs.filter(l => l.severity !== "info").length > 0 ? String(logs.filter(l => l.severity !== "info").length) : undefined },
   ];
 
@@ -414,6 +452,72 @@ export default function App() {
             <h1 className="text-lg font-semibold">Performance Controls</h1>
             <p className="text-xs text-slate-500">Changes require polkit authentication (pkexec). You will be prompted.</p>
             <ControlPanel gpu={gpu} cpu={cpu} onAction={showToast} />
+          </div>
+        )}
+
+        {/* Updates */}
+        {tab === "updates" && (
+          <div className="flex flex-col gap-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h1 className="text-lg font-semibold">System Updates</h1>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {sysInfo ? `${sysInfo.package_manager} · ${sysInfo.distro.split(' ').slice(0,2).join(' ')}` : ""}
+                </p>
+              </div>
+              <div className="flex gap-2">
+                <button
+                  onClick={fetchUpdateList}
+                  disabled={updatesLoading}
+                  className="text-xs px-3 py-1.5 rounded-lg bg-slate-800 text-slate-400 border border-slate-700 hover:bg-slate-700 transition-colors disabled:opacity-50"
+                >
+                  {updatesLoading ? "Checking…" : "Check"}
+                </button>
+                <button
+                  onClick={installAll}
+                  disabled={updatingPkg !== null || updateList.length === 0}
+                  className="text-xs px-4 py-1.5 rounded-lg bg-green-600 hover:bg-green-500 text-white font-semibold transition-colors disabled:opacity-50"
+                >
+                  {updatingPkg === "all" ? "Updating all…" : `Update All (${updateList.length})`}
+                </button>
+              </div>
+            </div>
+
+            {updateList.length === 0 && !updatesLoading && (
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 text-center">
+                <div className="text-slate-500 text-sm">Click "Check" to load available updates</div>
+              </div>
+            )}
+
+            {updatesLoading && (
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 text-center text-slate-500 text-sm">
+                Checking for updates…
+              </div>
+            )}
+
+            {updateList.length > 0 && (
+              <div className="flex flex-col gap-2 max-h-[600px] overflow-y-auto">
+                {updateList.map((pkg) => (
+                  <div key={pkg.name} className="bg-slate-900 border border-slate-800 rounded-xl p-3 flex items-center justify-between gap-4">
+                    <div className="flex flex-col gap-0.5 flex-1 min-w-0">
+                      <span className="text-sm font-semibold text-slate-200 truncate">{pkg.name}</span>
+                      <div className="flex gap-3 text-xs text-slate-500 font-mono">
+                        {pkg.current && <span>current: {pkg.current}</span>}
+                        <span className="text-green-400">→ {pkg.available}</span>
+                        {pkg.repo && <span className="text-slate-600">{pkg.repo}</span>}
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => installOne(pkg.name)}
+                      disabled={updatingPkg !== null}
+                      className="text-xs px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300 border border-slate-600 transition-colors disabled:opacity-50 shrink-0"
+                    >
+                      {updatingPkg === pkg.name ? "Updating…" : "Update"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 

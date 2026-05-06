@@ -73,6 +73,13 @@ export interface SystemIssue {
   fix: string;
 }
 
+export interface UpdatePackage {
+  name: string;
+  current: string;
+  available: string;
+  repo: string;
+}
+
 export interface KernelMessage {
   raw: string;
   severity: "critical" | "warning" | "info";

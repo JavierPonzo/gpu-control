@@ -19,6 +19,9 @@ pub fn run() {
             commands::get_top_processes,
             commands::run_dnf_check,
             commands::run_update_check,
+            commands::list_updates,
+            commands::install_all_updates,
+            commands::install_package,
             commands::get_kernel_messages,
         ])
         .run(tauri::generate_context!())

@@ -599,6 +599,14 @@ pub fn get_top_processes() -> Vec<serde_json::Value> {
     }).collect()
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct UpdatePackage {
+    pub name: String,
+    pub current: String,
+    pub available: String,
+    pub repo: String,
+}
+
 #[tauri::command]
 pub fn run_update_check() -> String {
     let pm = detect_package_manager(&detect_distro_id());
@@ -615,6 +623,111 @@ pub fn run_update_check() -> String {
 #[tauri::command]
 pub fn run_dnf_check() -> String {
     run_update_check()
+}
+
+#[tauri::command]
+pub fn list_updates() -> Vec<UpdatePackage> {
+    let pm = detect_package_manager(&detect_distro_id());
+    let mut packages = vec![];
+
+    match pm.as_str() {
+        "dnf" => {
+            let out = run_cmd("sh", &["-c", "dnf check-update --quiet 2>/dev/null | grep '^[a-zA-Z]'"]);
+            for line in out.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 3 {
+                    packages.push(UpdatePackage {
+                        name: parts[0].to_string(),
+                        current: String::new(),
+                        available: parts[1].to_string(),
+                        repo: parts[2].to_string(),
+                    });
+                }
+            }
+        }
+        "apt" => {
+            let out = run_cmd("sh", &["-c", "apt list --upgradable 2>/dev/null | grep -v 'Listing'"]);
+            for line in out.lines() {
+                // format: name/repo version arch [upgradable from: old]
+                let name = line.split('/').next().unwrap_or("").to_string();
+                let available = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let current = line.split("upgradable from: ").nth(1)
+                    .unwrap_or("").trim_end_matches(']').to_string();
+                let repo = line.split('/').nth(1).and_then(|s| s.split_whitespace().next())
+                    .unwrap_or("").to_string();
+                if !name.is_empty() {
+                    packages.push(UpdatePackage { name, current, available, repo });
+                }
+            }
+        }
+        "pacman" => {
+            let out = run_cmd("checkupdates", &[]);
+            for line in out.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 4 {
+                    packages.push(UpdatePackage {
+                        name: parts[0].to_string(),
+                        current: parts[1].to_string(),
+                        available: parts[3].to_string(),
+                        repo: String::new(),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    packages
+}
+
+#[tauri::command]
+pub fn install_all_updates() -> Result<String, String> {
+    let pm = detect_package_manager(&detect_distro_id());
+    let tool = detect_privilege_tool();
+
+    let cmd = match pm.as_str() {
+        "dnf"    => format!("{} dnf upgrade -y", tool),
+        "apt"    => format!("{} apt upgrade -y", tool),
+        "pacman" => format!("{} pacman -Syu --noconfirm", tool),
+        "zypper" => format!("{} zypper update -y", tool),
+        _ => return Err("Unknown package manager".into()),
+    };
+
+    let output = Command::new("sh").args(["-c", &cmd])
+        .output().map_err(|e| e.to_string())?;
+
+    if output.status.success() {
+        Ok(format!("All updates installed via {}", pm))
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).to_string())
+    }
+}
+
+#[tauri::command]
+pub fn install_package(package_name: String) -> Result<String, String> {
+    let pm = detect_package_manager(&detect_distro_id());
+    let tool = detect_privilege_tool();
+
+    // Basic safety: only allow alphanumeric, dash, dot, underscore in package names
+    if !package_name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '.' || c == '_') {
+        return Err("Invalid package name".into());
+    }
+
+    let cmd = match pm.as_str() {
+        "dnf"    => format!("{} dnf upgrade -y {}", tool, package_name),
+        "apt"    => format!("{} apt install -y {}", tool, package_name),
+        "pacman" => format!("{} pacman -S --noconfirm {}", tool, package_name),
+        "zypper" => format!("{} zypper install -y {}", tool, package_name),
+        _ => return Err("Unknown package manager".into()),
+    };
+
+    let output = Command::new("sh").args(["-c", &cmd])
+        .output().map_err(|e| e.to_string())?;
+
+    if output.status.success() {
+        Ok(format!("Updated {}", package_name))
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).to_string())
+    }
 }
 
 #[tauri::command]
